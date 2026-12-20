@@ -610,7 +610,14 @@ async function migrateAttachments(){
   let moved=0, failed=0;
   try{
     toast('جاري فحص المراسلات...');
-    const snap=await db.collection(COLL).get();
+    let last=null;
+    while(true){
+    // ⚡ نقرأ 5 مراسلات في كل مرة بدل تحميل كل البيانات دفعة واحدة
+    let q=db.collection(COLL).orderBy(firebase.firestore.FieldPath.documentId()).limit(5);
+    if(last) q=q.startAfter(last);
+    const snap=await q.get();
+    if(snap.empty) break;
+    last=snap.docs[snap.docs.length-1];
     for(const d of snap.docs){
       const sp=splitAtt(d.data());
       if(!sp.has) continue;
@@ -624,6 +631,7 @@ async function migrateAttachments(){
         attCache.set(d.id,sp.att);
         moved++; toast('جاري النقل... '+moved);
       }catch(e){failed++;console.warn('migrate',d.id,e);}
+    }
     }
     if(failed) toast('تم نقل '+moved+' وتعذر '+failed+' — تحقق من قواعد Firestore لمجموعة attachments',true);
     else toast(moved?'✓ تم نقل مرفقات '+moved+' مراسلة':'✓ البيانات محسّنة مسبقاً');
@@ -648,7 +656,6 @@ function initFB(){
   try{
     if(!firebase.apps.length) firebase.initializeApp(fbCfg);
     db=firebase.firestore();
-    try{db.enablePersistence({synchronizeTabs:true}).catch(()=>{});}catch(e){} // ⚡ عرض البيانات المحفوظة فوراً
     return true;
   }catch(e){return false;}
 }
