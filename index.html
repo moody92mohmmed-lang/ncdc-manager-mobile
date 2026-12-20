@@ -11,6 +11,9 @@
 <meta name="apple-mobile-web-app-title" content="NCDC بريد"/>
 <link rel="apple-touch-icon" href="icon-192.png"/>
 <link rel="manifest" href="manifest.json"/>
+<link rel="preconnect" href="https://firestore.googleapis.com" crossorigin/>
+<link rel="preconnect" href="https://www.gstatic.com" crossorigin/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet"/>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
@@ -323,6 +326,7 @@ body{background:var(--bg);color:var(--txt);min-height:100vh}
         <h1>لوحة المدير</h1>
         <p><span id="connDot" class="wait"></span><span id="connTxt">جاري الاتصال...</span></p>
       </div>
+      <button class="ib" id="speedBtn" title="تسريع البيانات (نقل المرفقات)">⚡</button>
       <button class="ib" id="notifyBtn" title="تفعيل الإشعارات">🔔</button>
       <button class="ib" onclick="logoutMgr()" title="خروج">↩</button>
     </div>
@@ -571,12 +575,80 @@ let attachedImg=null, attachedName='';
 let currentRole=null;
 let viewerSrc='', viewerName='';
 let pendingDeleteId=null;
+let myMails=[];
+
+/* ══ ⚡ المرفقات في مجموعة منفصلة (لتسريع التحميل) ══
+   المراسلة في mails تبقى خفيفة (نصوص فقط)، والصور/PDF بصيغة Base64
+   تُحفظ في attachments/{نفس رقم المراسلة} وتُحمَّل فقط عند فتح المراسلة. */
+const ATT_COLL='attachments';
+const ATT_FIELDS=['att','img','image','imageUrl','photo','photoUrl','scan','file','fileUrl','pdfUrl','attachment','attachmentUrl','documentUrl','url'];
+const attCache=new Map();
+function isDataUrl(v){return typeof v==='string'&&v.startsWith('data:');}
+function splitAtt(obj){
+  const main={...obj}, att={};
+  ATT_FIELDS.forEach(k=>{if(isDataUrl(main[k])){att[k]=main[k];delete main[k];}});
+  const keys=Object.keys(att);
+  if(keys.includes('att')) main.hasAtt=true;
+  if(keys.some(k=>k!=='att')) main.hasImg=true;
+  return {main, att, has:keys.length>0};
+}
+function needsAtt(m){return !!m&&(m.hasAtt||m.hasImg)&&!attCache.has(m.id);}
+async function fetchAtt(id){
+  if(attCache.has(id)) return attCache.get(id);
+  const s=await db.collection(ATT_COLL).doc(id).get();
+  const d=s.exists?s.data():{};
+  attCache.set(id,d);
+  return d;
+}
+function withAtt(m){const a=m&&attCache.get(m.id);return a?{...m,...a}:m;}
+
+/* ══ ⚡ نقل مرفقات المراسلات القديمة (مرة واحدة) ══ */
+async function migrateAttachments(){
+  if(!db) initFB();
+  if(!confirm('سيتم نقل الصور والملفات المحفوظة داخل المراسلات إلى مجموعة منفصلة (attachments) لتسريع التحميل.\nلن يُحذف أي مرفق. متابعة؟')) return;
+  const btn=document.getElementById('speedBtn'); btn.disabled=true;
+  let moved=0, failed=0;
+  try{
+    toast('جاري فحص المراسلات...');
+    const snap=await db.collection(COLL).get();
+    for(const d of snap.docs){
+      const sp=splitAtt(d.data());
+      if(!sp.has) continue;
+      try{
+        await db.collection(ATT_COLL).doc(d.id).set(sp.att,{merge:true});   // نسخ المرفق أولاً
+        const upd={};
+        Object.keys(sp.att).forEach(k=>upd[k]=firebase.firestore.FieldValue.delete());
+        if(sp.main.hasAtt) upd.hasAtt=true;
+        if(sp.main.hasImg) upd.hasImg=true;
+        await db.collection(COLL).doc(d.id).update(upd);                    // ثم إزالته من المراسلة
+        attCache.set(d.id,sp.att);
+        moved++; toast('جاري النقل... '+moved);
+      }catch(e){failed++;console.warn('migrate',d.id,e);}
+    }
+    if(failed) toast('تم نقل '+moved+' وتعذر '+failed+' — تحقق من قواعد Firestore لمجموعة attachments',true);
+    else toast(moved?'✓ تم نقل مرفقات '+moved+' مراسلة':'✓ البيانات محسّنة مسبقاً');
+  }catch(e){toast('خطأ: '+(e.code||e.message),true);}
+  btn.disabled=false;
+}
+
+/* صورة في "مراسلاتي" تُحمَّل عند الضغط فقط */
+async function showMyImg(id){
+  let m=myMails.find(x=>x.id===id); if(!m) return;
+  if(needsAtt(m)){
+    toast('جاري تحميل الصورة...');
+    try{await fetchAtt(id);}catch(e){toast('تعذر تحميل الصورة',true);return;}
+  }
+  m=withAtt(m);
+  const src=[m.img,m.imageUrl,m.image,m.photoUrl,m.scan,m.photo].find(x=>x);
+  if(src) openViewer(src,m.subject||'صورة',false); else toast('لا توجد صورة',true);
+}
 
 /* ── init ── */
 function initFB(){
   try{
     if(!firebase.apps.length) firebase.initializeApp(fbCfg);
     db=firebase.firestore();
+    try{db.enablePersistence({synchronizeTabs:true}).catch(()=>{});}catch(e){} // ⚡ عرض البيانات المحفوظة فوراً
     return true;
   }catch(e){return false;}
 }
@@ -748,8 +820,12 @@ async function submitMail(){
       source:'employee-mobile',
       createdAt:firebase.firestore.FieldValue.serverTimestamp()
     };
-    if(attachedImg) doc.img=attachedImg;
-    await db.collection(COLL).add(doc);
+    const newRef=db.collection(COLL).doc();
+    if(attachedImg){
+      await db.collection(ATT_COLL).doc(newRef.id).set({img:attachedImg}); // ⚡ الصورة في مجموعة منفصلة
+      doc.hasImg=true;
+    }
+    await newRef.set(doc);
     document.getElementById('successOverlay').style.display='flex';
     resetForm();
   }catch(e){toast('خطأ: '+(e.message||e.code),true);}
@@ -773,11 +849,11 @@ async function loadMyMails(){
   const el=document.getElementById('myList');
   el.className='loading'; el.textContent='جاري التحميل...';
   try{
-    const snap=await db.collection(COLL).get();
+    const snap=await db.collection(COLL).where('source','==','employee-mobile').get();
     let docs=snap.docs
       .map(d=>({id:d.id,...d.data()}))
-      .filter(m=>m.source==='employee-mobile')
       .sort((a,b)=>(b.createdAt?.toMillis?.()||0)-(a.createdAt?.toMillis?.()||0));
+    myMails=docs;
     if(!docs.length){el.className='empty';el.textContent='لا توجد مراسلات بعد';return;}
     el.className='';
     el.innerHTML=docs.map(m=>{
@@ -800,7 +876,7 @@ async function loadMyMails(){
           </div>
           <div style="font-size:15px;font-weight:800;margin:8px 0 6px">${esc(m.subject||'—')}</div>
           <div style="font-size:12px;color:var(--mut);line-height:1.8">الرقم: ${esc(m.ref||'—')}<br>الجهة: ${esc(m.party||'—')}<br>التاريخ: ${esc(m.date||'—')}</div>
-          ${m.img?`<img style="width:100%;border-radius:12px;border:1px solid var(--line);margin-top:10px;display:block;cursor:pointer" src="${m.img}" alt="صورة" onclick="openViewer('${escA(m.img)}','${escA(m.subject||'صورة')}',false)"/>`:''}
+          ${(m.img||m.hasImg)?`<button class="view-btn" style="margin-top:10px;width:100%" onclick="showMyImg('${escA(m.id)}')">🖼️ عرض الصورة المرفقة</button>`:''}
           ${commentHtml}
         </div>
       </div>`;
@@ -916,9 +992,14 @@ function renderMails(){
 }
 
 /* ══ ✅ تفاصيل المراسلة — مع التعليق والحذف ══ */
-function openDetail(id){
-  const m=mails.find(x=>x.id===id);
+async function openDetail(id){
+  let m=mails.find(x=>x.id===id);
   if(!m){toast('لم يتم العثور',true);return;}
+  if(needsAtt(m)){
+    toast('جاري تحميل المرفق...');
+    try{await fetchAtt(id);}catch(e){toast('تعذر تحميل المرفق: '+(e.code||e.message),true);}
+  }
+  m=withAtt(m);
   const st=getSt(m);
   const img=[m.img,m.imageUrl,m.image,m.photoUrl,m.scan,m.photo].find(x=>x)||'';
   const att=[m.att,m.attachmentUrl,m.pdfUrl,m.fileUrl,m.file,m.url,m.attachment,m.documentUrl].find(x=>x)||'';
@@ -1018,6 +1099,7 @@ document.getElementById('confirmYesBtn').addEventListener('click',async()=>{
   closeDetail();
   try{
     await db.collection(COLL).doc(id).delete();
+    db.collection(ATT_COLL).doc(id).delete().catch(()=>{}); attCache.delete(id);
     mails=mails.filter(x=>x.id!==id);
     renderMails();
     toast('✓ تم حذف المراسلة');
@@ -1183,6 +1265,7 @@ document.addEventListener('change',e=>{
   if(e.target?.id==='stSel') changeSt(e.target.dataset.id,e.target.value);
 });
 document.getElementById('notifyBtn').addEventListener('click',reqNotif);
+document.getElementById('speedBtn').addEventListener('click',migrateAttachments);
 document.getElementById('allowNotifBtn').addEventListener('click',reqNotif);
 document.getElementById('refreshBtn').addEventListener('click',doRefresh);
 document.getElementById('retryBtn').addEventListener('click',()=>{retryCount=0;hideFBErr();startListen();});
